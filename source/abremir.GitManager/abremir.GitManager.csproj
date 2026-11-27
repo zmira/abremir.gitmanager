@@ -9,9 +9,9 @@
 
   <ItemGroup>
     <PackageReference Include="Kurukuru" Version="1.5.0" />
-    <PackageReference Include="LibGit2Sharp" Version="0.31.0" />
-    <PackageReference Include="System.CommandLine" Version="2.0.10" />
-    <PackageReference Include="Terminal.Gui" Version="2.4.17" />
+    <PackageReference Include="LibGit2Sharp" Version="0.32.0" />
+    <PackageReference Include="System.CommandLine" Version="3.0.0" />
+    <PackageReference Include="Terminal.Gui" Version="2.6.0" />
   </ItemGroup>
 
 </Project>
