@@ -30,7 +30,6 @@ rootCommand.SetAction(async parseResult =>
         spinner.Text = string.Empty;
     }, Patterns.Dots);
 
-    ConfigurationManager.Enable(ConfigLocations.All);
     ThemeManager.Theme = "Anders";
     using IApplication app = Application.Create().Init();
     app.Run<RepositoryManager>();

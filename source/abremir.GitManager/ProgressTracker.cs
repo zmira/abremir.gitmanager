@@ -5,15 +5,21 @@ using Terminal.Gui.Views;
 
 namespace abremir.GitManager;
 
+/// <summary>
+/// Modal progress dialog that runs an asynchronous operation and closes automatically on completion,
+/// supporting lock-free progress updates from concurrent worker tasks.
+/// </summary>
 internal class ProgressTracker : Dialog
 {
-    public bool Processing = true;
+    private const float UiReportThreshold = 0.01f;
 
-    private ProgressBar _progressBar;
+    private readonly ProgressBar _progressBar;
+    private float _fraction;
+    private float _lastReportedUiFraction;
 
-    private ProgressTracker(CommandType commandType)
+    public ProgressTracker(CommandType commandType, Func<ProgressTracker, Task> trackerAction)
     {
-        Title = RepositoryManager.ActionableCommands.Find(command => command.Type == commandType)!.Description;
+        Title = RepositoryManager.ActionableCommands.Find(command => command.Type == commandType).Description;
         Width = Dim.Percent(50);
         Height = Dim.Auto();
         ShadowStyle = ShadowStyles.None;
@@ -26,35 +32,59 @@ internal class ProgressTracker : Dialog
         };
 
         Add(_progressBar);
-    }
 
-    public ProgressTracker(CommandType commandType, Action<ProgressBar> trackerAction) : this(commandType)
-    {
-        Initialized += (s, _) =>
+        Initialized += async (_, _) =>
         {
             KeyBindings.Remove(Key.Esc);
 
-            if (trackerAction is not null)
+            try
             {
-                trackerAction(_progressBar);
+                await trackerAction(this);
             }
-            _progressBar.Fraction = 1f;
-            Processing = false;
+            finally
+            {
+                App?.Invoke(app =>
+                {
+                    _fraction = 1f;
+                    _progressBar.Fraction = 1f;
+                    app.RequestStop(this);
+                });
+            }
         };
     }
 
-    public ProgressTracker(CommandType commandType, Func<ProgressBar, Task> trackerAction) : this(commandType)
-    {
-        Initialized += async (s, _) =>
-        {
-            KeyBindings.Remove(Key.Esc);
+    public float Fraction => Volatile.Read(ref _fraction);
 
-            if (trackerAction is not null)
-            {
-                await trackerAction(_progressBar);
-            }
-            _progressBar.Fraction = 1f;
-            Processing = false;
-        };
+    public void ReportProgress(float fraction)
+    {
+        var clamped = Math.Clamp(fraction, 0f, 1f);
+        Volatile.Write(ref _fraction, clamped);
+        UpdateProgressBar(clamped);
+    }
+
+    public void IncrementProgress(float delta)
+    {
+        float initialValue, computedValue;
+        do
+        {
+            initialValue = Volatile.Read(ref _fraction);
+            computedValue = Math.Clamp(initialValue + delta, 0f, 1f);
+        }
+        while (Interlocked.CompareExchange(ref _fraction, computedValue, initialValue) != initialValue);
+
+        UpdateProgressBar(computedValue);
+    }
+
+    private void UpdateProgressBar(float fraction)
+    {
+        // Throttle UI-thread dispatches to >= 1% steps (or boundary values) to avoid flooding the main loop.
+        var lastReported = Volatile.Read(ref _lastReportedUiFraction);
+        if (fraction is > 0f and < 1f && MathF.Abs(fraction - lastReported) < UiReportThreshold)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _lastReportedUiFraction, fraction);
+        App?.Invoke(_ => _progressBar.Fraction = fraction);
     }
 }

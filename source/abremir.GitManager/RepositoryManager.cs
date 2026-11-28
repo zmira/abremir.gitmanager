@@ -14,18 +14,24 @@ internal partial class RepositoryManager : Window
 {
     public static event EventHandler<EventArgs>? UiInitialized;
 
+    private const string GitRepoManagerWindowTitle = "abremir.GitManager";
+    // Cap retained log lines in an O(1) queue to avoid unbounded growth and O(n) buffer shifts.
+    private const int MaxLogLines = 2_000;
+
     private readonly FrameView _repositoryWindow;
     private readonly TreeView _repositoryTree;
     private readonly ScrollableCode _logWindow;
     private readonly ConcurrentQueue<LogItem> _logQueue = [];
-    private bool _processing;
-    private string? _basePath;
+    private readonly Queue<string> _logLines = new();
     private readonly CheckBox _filterByDirty;
     private readonly CheckBox _filterByBehind;
     private readonly CheckBox _filterByError;
-    private IEnumerable<ITreeNode> _originalNodeList = [];
-
-    private const string GitRepoManagerWindowTitle = "abremir.GitManager";
+    // Pre-indexed shortcut maps for O(1) KeyDown dispatch.
+    private readonly Dictionary<Key, Action> _repositoryWindowKeyMap = [];
+    private readonly Dictionary<Key, Action> _logWindowKeyMap = [];
+    private List<RepositoryNode> _originalNodeList = [];
+    private bool _processing;
+    private string? _basePath;
 
     internal static List<ActionableCommand> ActionableCommands = [];
 
@@ -110,32 +116,50 @@ internal partial class RepositoryManager : Window
 
         MenuItem[] GetContextMenuItems()
         {
-            var repositoryNode = _repositoryTree!.SelectedObject;
-            var branchNodeIsSelected = repositoryNode is BranchNode && _repositoryTree.IsExpanded(_repositoryTree.GetParent(repositoryNode));
-            var selectedNodeIsVisible = branchNodeIsSelected || repositoryNode is RepositoryNode;
+            var selectedObject = _repositoryTree.SelectedObject;
+            var branchNodeIsSelected = selectedObject is BranchNode && _repositoryTree.IsExpanded(_repositoryTree.GetParent(selectedObject));
+            var selectedNodeIsVisible = branchNodeIsSelected || selectedObject is RepositoryNode;
 
-            if (branchNodeIsSelected)
+            var repositoryNode = branchNodeIsSelected
+                ? _repositoryTree.GetParent(selectedObject) as RepositoryNode
+                : selectedObject as RepositoryNode;
+
+            var isDirty = selectedNodeIsVisible && repositoryNode?.Status?.IsDirty == true;
+
+            List<MenuItem> branchItems = [];
+            List<MenuItem> repoItems = [];
+            List<MenuItem> dirtyItems = [];
+            List<MenuItem> windowItems = [];
+
+            foreach (var command in ActionableCommands)
             {
-                repositoryNode = _repositoryTree.GetParent(repositoryNode);
+                if (branchNodeIsSelected && command.Target.HasFlag(Target.BranchNode))
+                {
+                    branchItems.Add(new MenuItem(command.Description, null, command.Action, command.Shortcut));
+                }
+
+                if (selectedNodeIsVisible && command.Target.HasFlag(Target.RepositoryNode))
+                {
+                    if (command.Type is CommandType.ViewChangesInSelectedRepository)
+                    {
+                        if (isDirty)
+                        {
+                            dirtyItems.Add(new MenuItem(command.Description, null, command.Action, command.Shortcut));
+                        }
+                    }
+                    else
+                    {
+                        repoItems.Add(new MenuItem(command.Description, null, command.Action, command.Shortcut));
+                    }
+                }
+
+                if (command.Target.HasFlag(Target.RepositoryWindow))
+                {
+                    windowItems.Add(new MenuItem(command.Description, null, command.Action, command.Shortcut));
+                }
             }
 
-            var isDirty = selectedNodeIsVisible && (repositoryNode as RepositoryNode)!.Status?.IsDirty == true;
-
-            return
-            [
-                .. ActionableCommands.Where(
-                    command => branchNodeIsSelected && command.Target.HasFlag(Target.BranchNode)).Select(
-                        command => new MenuItem(command.Description, null, command.Action, command.Shortcut)),
-                .. ActionableCommands.Where(
-                    command => selectedNodeIsVisible && command.Target.HasFlag(Target.RepositoryNode) && command.Type is not CommandType.ViewChangesInSelectedRepository).Select(
-                        command => new MenuItem(command.Description, null, command.Action, command.Shortcut)),
-                .. ActionableCommands.Where(
-                    command => isDirty && command.Type is CommandType.ViewChangesInSelectedRepository).Select(
-                        command => new MenuItem(command.Description, null, command.Action, command.Shortcut)),
-                .. ActionableCommands.Where(
-                    command => command.Target.HasFlag(Target.RepositoryWindow)).Select(
-                        command => new MenuItem(command.Description, null, command.Action, command.Shortcut)),
-            ];
+            return [.. branchItems, .. repoItems, .. dirtyItems, .. windowItems];
         }
 
         _repositoryTree.MouseEvent += (_, e) =>
@@ -155,7 +179,7 @@ internal partial class RepositoryManager : Window
         var statusBarItems = new Shortcut[]
         {
             new(Key.Q.WithAlt, "_Quit", () => App!.RequestStop()),
-            new(Key.H.WithAlt, "_Help", () => ShowHelp())
+            new(Key.H.WithAlt, "_Help", ShowHelp)
         };
 
         var statusBar = new StatusBar(statusBarItems);
@@ -191,29 +215,24 @@ internal partial class RepositoryManager : Window
 
         _repositoryWindow.KeyDown += (_, k) =>
         {
-            Action? action = ActionableCommands.Find(command => command.Shortcut == k
-                && (command.Target.HasFlag(Target.RepositoryNode)
-                    || command.Target.HasFlag(Target.BranchNode)
-                    || command.Target.HasFlag(Target.RepositoryWindow))).Action;
-
-            action?.Invoke();
-
-            k.Handled = action is not null;
+            if (_repositoryWindowKeyMap.TryGetValue(k, out var action))
+            {
+                action();
+                k.Handled = true;
+            }
         };
 
         _logWindow.KeyDown += (_, k) =>
         {
-            Action? action = ActionableCommands.Find(command => command.Shortcut == k
-                && command.Target.HasFlag(Target.LogWindow)).Action;
-            action?.Invoke();
-
-            k.Handled = action is not null;
+            if (_logWindowKeyMap.TryGetValue(k, out var action))
+            {
+                action();
+                k.Handled = true;
+            }
         };
 
         _filterByDirty.Activated += (_, _) => FilterRepositoryList();
-
         _filterByBehind.Activated += (_, _) => FilterRepositoryList();
-
         _filterByError.Activated += (_, _) => FilterRepositoryList();
 
         Initialized += (s, _) =>
@@ -225,14 +244,17 @@ internal partial class RepositoryManager : Window
             {
                 if (!_logQueue.IsEmpty)
                 {
-                    string logs = string.Empty;
                     while (_logQueue.TryDequeue(out var log))
                     {
                         // TODO: text color based on LogType  => revisit once https://github.com/gui-cs/Terminal.Gui/pull/1628 has been merged
-                        logs += $"{log.Timestamp:yyyy\\-MM\\-dd HH\\:mm\\:ss\\.ffff} {log.Message}{Environment.NewLine}";
+                        _logLines.Enqueue($"{log.Timestamp:yyyy\\-MM\\-dd HH\\:mm\\:ss\\.ffff} {log.Message}");
+                        if (_logLines.Count > MaxLogLines)
+                        {
+                            _logLines.Dequeue();
+                        }
                     }
 
-                    _logWindow.Text += logs;
+                    _logWindow.Text = string.Join(Environment.NewLine, _logLines) + Environment.NewLine;
                     _logWindow.VerticalScrollBar.Value = _logWindow.VerticalScrollBar.ScrollableContentSize;
 
                     if (_logWindow.Visible)
@@ -264,21 +286,16 @@ internal partial class RepositoryManager : Window
         int repositoryCount = 0;
         ResetLogWindow();
 
-        WrapProgress(CommandType.LoadRepositories, progress => repositoryCount = LoadRepositoriesHandler(_basePath!, progress));
+        WrapProgress(CommandType.LoadRepositories, async progress => repositoryCount = await LoadRepositoriesHandler(_basePath!, progress));
 
         if (repositoryCount is 0)
         {
             ToggleLogWindowVisibility(true);
         }
-        else
+        else if (getStatus)
         {
-            if (getStatus)
-            {
-                RetrieveStatusForAllRepositories();
-            }
+            RetrieveStatusForAllRepositories();
         }
-
-        _originalNodeList = _repositoryTree.Objects ?? [];
 
         if (!UpdateFilterStatus())
         {
@@ -286,7 +303,26 @@ internal partial class RepositoryManager : Window
         }
 
         _repositoryTree.SetFocus();
+    }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            DisposeOriginalNodes();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private void DisposeOriginalNodes()
+    {
+        foreach (var node in _originalNodeList)
+        {
+            node.Dispose();
+        }
+
+        _originalNodeList = [];
     }
 
     private void LogInfo(string message) =>
@@ -301,6 +337,7 @@ internal partial class RepositoryManager : Window
     private void ResetLogWindow()
     {
         _logQueue.Clear();
+        _logLines.Clear();
         _logWindow.Text = string.Empty;
     }
 
@@ -335,9 +372,10 @@ internal partial class RepositoryManager : Window
         StringBuilder aboutMessage = new();
         aboutMessage.AppendLine(string.Empty);
 
-        ActionableCommands.ForEach(
-            command => aboutMessage.AppendLine(
-                $"{command.Shortcut} - {command.Description}".PadLeft(4).PadRight(60)));
+        foreach (var command in ActionableCommands)
+        {
+            aboutMessage.AppendLine($"{command.Shortcut} - {command.Description}".PadLeft(4).PadRight(60));
+        }
 
         MessageBox.Query(App!, "Help", aboutMessage.ToString(), buttons: "_Close");
     }
@@ -358,6 +396,11 @@ internal partial class RepositoryManager : Window
         if (repositoryNode is BranchNode)
         {
             repositoryNode = _repositoryTree.GetParent(repositoryNode);
+        }
+
+        if (repositoryNode is null)
+        {
+            return;
         }
 
         if (_repositoryTree.IsExpanded(repositoryNode))
@@ -383,22 +426,22 @@ internal partial class RepositoryManager : Window
     }
 
     private void FetchForSelectedRepository() =>
-        WrapProgress(CommandType.FetchForSelectedRepository, async progress => await FetchForSelectedRepositoryHandler(progress: progress));
+        WrapProgress(CommandType.FetchForSelectedRepository, progress => FetchForSelectedRepositoryHandler(progress: progress));
 
     private void FetchForAllRepositories() =>
-        WrapProgress(CommandType.FetchForAllRepositories, async progress => await FetchForAllRepositoriesHandler(progress));
+        WrapProgress(CommandType.FetchForAllRepositories, progress => FetchForAllRepositoriesHandler(progress));
 
     private void PullForSelectedRepository() =>
-        WrapProgress(CommandType.PullForSelectedRepository, async progress => await PullForSelectedRepositoryHandler(progress: progress, filter: FilterRepositoryList));
+        WrapProgress(CommandType.PullForSelectedRepository, progress => PullForSelectedRepositoryHandler(progress: progress, filter: FilterRepositoryList));
 
     private void PullForAllRepositories() =>
-        WrapProgress(CommandType.PullForAllRepositories, async progress => await PullForAllRepositoriesHandler(progress, FilterRepositoryList));
+        WrapProgress(CommandType.PullForAllRepositories, progress => PullForAllRepositoriesHandler(progress, FilterRepositoryList));
 
     private void ResetSelectedBranch() =>
-        WrapProgress(CommandType.ResetSelectedBranch, async progress => await ResetSelectedBranchHandler(progress, FilterRepositoryList));
+        WrapProgress(CommandType.ResetSelectedBranch, progress => ResetSelectedBranchHandler(progress, FilterRepositoryList));
 
     private void RetrieveStatusForSelectedRepository() =>
-        WrapProgress(CommandType.RetrieveStatusForSelectedRepository, async progress => await RetrieveStatusForSelectedRepositoryHandler(progress: progress));
+        WrapProgress(CommandType.RetrieveStatusForSelectedRepository, progress => RetrieveStatusForSelectedRepositoryHandler(progress: progress));
 
     private void RetrieveStatusForAllRepositories() =>
         WrapProgress(CommandType.RetrieveStatusForAllRepositories, RetrieveStatusForAllRepositoriesHandler);
@@ -408,7 +451,7 @@ internal partial class RepositoryManager : Window
         {
             await FetchForSelectedRepositoryHandler(progress: progress, split: true);
             await PullForSelectedRepositoryHandler(progress: progress, split: true);
-            progress.Fraction = 1f;
+            progress.ReportProgress(1f);
         });
 
     private void UpdateAllRepositories() =>
@@ -416,35 +459,32 @@ internal partial class RepositoryManager : Window
         {
             await FetchForAllRepositoriesHandler(progress, split: true);
             await PullForAllRepositoriesHandler(progress, split: true);
-            progress.Fraction = 1f;
+            progress.ReportProgress(1f);
         });
 
     private void ViewChangesInSelectedRepository()
     {
+        var repositoryNode = GetRepositoryNode(_repositoryTree.SelectedObject);
+        if (repositoryNode is null)
+        {
+            return;
+        }
+
         ObservableCollection<ChangedItem> changedItems = [];
-        var repositoryNode = _repositoryTree.SelectedObject;
 
-        WrapProgress(CommandType.ViewChangesInSelectedRepository, (progress) =>
+        WrapProgress(CommandType.ViewChangesInSelectedRepository, async progress =>
         {
-            progress.Fraction = 0.25f;
-            if (repositoryNode is BranchNode)
-            {
-                repositoryNode = _repositoryTree.GetParent(repositoryNode);
-            }
-
-            progress.Fraction = 0.5f;
-            var repository = (repositoryNode as RepositoryNode)!.Repository;
-
-            progress.Fraction = 0.75f;
-            changedItems = [.. RepositoryActions.GetChanges(repository).OrderBy(item => item.Path)];
-
-            progress.Fraction = 1f;
+            progress.ReportProgress(0.25f);
+            var items = await Task.Run(() => RepositoryActions.GetChanges(repositoryNode.Repository).OrderBy(item => item.Path).ToList());
+            changedItems = new ObservableCollection<ChangedItem>(items);
+            progress.ReportProgress(1f);
         });
 
-        App!.Run(new RepositoryChangesViewer((repositoryNode as RepositoryNode)!.RepositoryName, changedItems));
+        using var viewer = new RepositoryChangesViewer(repositoryNode.RepositoryName, changedItems);
+        App!.Run(viewer);
     }
 
-    private void WrapProgress(CommandType commandType, Action<ProgressBar> trackerAction)
+    private void WrapProgress(CommandType commandType, Func<ProgressTracker, Task> trackerAction)
     {
         if (_processing)
         {
@@ -453,53 +493,16 @@ internal partial class RepositoryManager : Window
 
         _processing = true;
 
-        var tracker = new ProgressTracker(commandType, trackerAction);
-
-        var timeout = App!.AddTimeout(TimeSpan.FromMilliseconds(100), () =>
+        try
         {
-            if (!tracker.Processing)
-            {
-                App!.Invoke((app) => app.RequestStop(tracker));
-            }
-            return tracker.Processing;
-        });
-
-        App!.Run(tracker);
-
-        tracker.Dispose();
-
-        _ = UpdateFilterStatus();
-
-        _processing = false;
-    }
-
-    private void WrapProgress(CommandType commandType, Func<ProgressBar, Task> trackerAction)
-    {
-        if (_processing)
-        {
-            return;
+            using var tracker = new ProgressTracker(commandType, trackerAction);
+            App!.Run(tracker);
+            _ = UpdateFilterStatus();
         }
-
-        _processing = true;
-
-        var tracker = new ProgressTracker(commandType, trackerAction);
-
-        var timeout = App!.AddTimeout(TimeSpan.FromMilliseconds(100), () =>
+        finally
         {
-            if (!tracker.Processing)
-            {
-                App!.Invoke((app) => app.RequestStop(tracker));
-            }
-            return tracker.Processing;
-        });
-
-        App!.Run(tracker);
-
-        tracker.Dispose();
-
-        _ = UpdateFilterStatus();
-
-        _processing = false;
+            _processing = false;
+        }
     }
 
     private void ChangeBaseDirectory()
@@ -509,7 +512,7 @@ internal partial class RepositoryManager : Window
             return;
         }
 
-        var directorySelection = new OpenDialog
+        using var directorySelection = new OpenDialog
         {
             Title = "Change base directory",
             Text = "Select new base directory to search for git repositories",
@@ -520,68 +523,105 @@ internal partial class RepositoryManager : Window
 
         App!.Run(directorySelection);
 
-        directorySelection.Disposing += async (s, _) =>
+        if (!directorySelection.Canceled && !string.IsNullOrWhiteSpace(directorySelection.Path))
         {
-            var dialog = (OpenDialog?)s;
-            if (dialog?.Canceled is not true && !string.IsNullOrWhiteSpace(dialog?.Path ?? string.Empty))
-            {
-                _basePath = null;
-
-                LoadRepositories(dialog!.Path);
-            }
-        };
-
-        directorySelection.Dispose();
+            _basePath = null;
+            LoadRepositories(directorySelection.Path);
+        }
     }
 
     private void FilterRepositoryList()
     {
-        IEnumerable<RepositoryNode> objects = _originalNodeList.Select(o => o as RepositoryNode).Where(o => o is not null)!;
+        var filterDirty = _filterByDirty.Enabled && _filterByDirty.Value is CheckState.Checked;
+        var filterBehind = _filterByBehind.Enabled && _filterByBehind.Value is CheckState.Checked;
+        var filterError = _filterByError.Enabled && _filterByError.Value is CheckState.Checked;
 
-        if (_filterByDirty.Enabled && _filterByDirty.Value is CheckState.Checked)
+        IReadOnlyList<RepositoryNode> targetNodes;
+        if (!filterDirty && !filterBehind && !filterError)
         {
-            objects = objects.Where(o => o?.Status?.IsDirty ?? false);
+            targetNodes = _originalNodeList;
+        }
+        else
+        {
+            List<RepositoryNode> filtered = new(_originalNodeList.Count);
+            foreach (var node in _originalNodeList)
+            {
+                if (filterDirty && node.Status?.IsDirty != true)
+                {
+                    continue;
+                }
+
+                if (filterBehind && !node.CurrentRepositoryHeadIsBehind)
+                {
+                    continue;
+                }
+
+                if (filterError && !node.HasError)
+                {
+                    continue;
+                }
+
+                filtered.Add(node);
+            }
+
+            targetNodes = filtered;
         }
 
-        if (_filterByBehind.Enabled && _filterByBehind.Value is CheckState.Checked)
-        {
-            objects = objects.Where(o => o?.CurrentRepositoryHeadIsBehind ?? false);
-        }
-
-        if (_filterByError.Enabled && _filterByError.Value is CheckState.Checked)
-        {
-            objects = objects.Where(o => o?.HasError ?? false);
-        }
-
-        if (objects.Count() != (_repositoryTree.Objects?.Count() ?? 0))
+        var currentObjects = _repositoryTree.Objects;
+        if (currentObjects is null || !currentObjects.SequenceEqual(targetNodes))
         {
             _repositoryTree.SelectedObject = null;
             _repositoryTree.ClearObjects();
-            _repositoryTree.AddObjects(objects);
+            _repositoryTree.AddObjects(targetNodes);
         }
     }
 
     private bool UpdateFilterStatus()
     {
-        bool hasDirty = _originalNodeList.Any(o => (o as RepositoryNode)?.Status?.IsDirty ?? false);
-        bool hasBehind = _originalNodeList.Any(o => (o as RepositoryNode)?.CurrentRepositoryHeadIsBehind ?? false);
-        bool hasError = _originalNodeList.Any(o => (o as RepositoryNode)?.HasError ?? false);
+        bool hasDirty = false;
+        bool hasBehind = false;
+        bool hasError = false;
+
+        foreach (var node in _originalNodeList)
+        {
+            if (!hasDirty && node.Status?.IsDirty == true)
+            {
+                hasDirty = true;
+            }
+
+            if (!hasBehind && node.CurrentRepositoryHeadIsBehind)
+            {
+                hasBehind = true;
+            }
+
+            if (!hasError && node.HasError)
+            {
+                hasError = true;
+            }
+
+            if (hasDirty && hasBehind && hasError)
+            {
+                break;
+            }
+        }
+
         bool swap = false;
 
         if (!hasDirty && _filterByDirty.Value is CheckState.Checked)
         {
-            swap |= true;
+            swap = true;
             _filterByDirty.Value = CheckState.UnChecked;
         }
+
         if (!hasBehind && _filterByBehind.Value is CheckState.Checked)
         {
-            swap |= true;
+            swap = true;
             _filterByBehind.Value = CheckState.UnChecked;
         }
 
         if (!hasError && _filterByError.Value is CheckState.Checked)
         {
-            swap |= true;
+            swap = true;
             _filterByError.Value = CheckState.UnChecked;
         }
 
@@ -599,8 +639,12 @@ internal partial class RepositoryManager : Window
 
     private void LoadActionableCommands()
     {
+        var copyPathKey = (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? Key.C : Key.Y).WithCtrl;
+
         ActionableCommands =
         [
+            new(CommandType.CopyPathToClipboard, Target.RepositoryNode, "Copy repository path to clipboard", copyPathKey, CopySelectedRepositoryPathToClipboard),
+
             // branch specific commands
             new(CommandType.CheckoutSelectedBranch, Target.BranchNode, "Checkout selected branch", Key.C, CheckoutSelectedBranch),
             new(CommandType.ResetSelectedBranch, Target.BranchNode, "Reset selected branch", Key.R, ResetSelectedBranch),
@@ -612,8 +656,8 @@ internal partial class RepositoryManager : Window
             new(CommandType.PullForSelectedRepository, Target.RepositoryNode, "Pull for selected repository", Key.P, PullForSelectedRepository),
             new(CommandType.UpdateSelectedRepository, Target.RepositoryNode, "Update selected repository", Key.Y, UpdateSelectedRepository),
             new(CommandType.ViewChangesInSelectedRepository, Target.RepositoryNode, "View Changes in selected repository", Key.V, ViewChangesInSelectedRepository),
-            new(CommandType.ExpandAllNodes, Target.RepositoryNode, "Expand selected repository node", Key.CursorRight, ToggleExpandSelectedRepositoryNode),
-            new(CommandType.ExpandAllNodes, Target.RepositoryNode, "Collapse selected repository node", Key.CursorLeft, ToggleExpandSelectedRepositoryNode),
+            new(CommandType.ExpandSelectedNode, Target.RepositoryNode, "Expand selected repository node", Key.CursorRight, ToggleExpandSelectedRepositoryNode),
+            new(CommandType.CollapseSelectedNode, Target.RepositoryNode, "Collapse selected repository node", Key.CursorLeft, ToggleExpandSelectedRepositoryNode),
 
             // bulk repository commands
             new(CommandType.RetrieveStatusForAllRepositories, Target.RepositoryWindow, "Retrieve status for all repositories", Key.S.WithShift, RetrieveStatusForAllRepositories),
@@ -623,7 +667,7 @@ internal partial class RepositoryManager : Window
 
             // generic commands
             new(CommandType.LoadRepositories, Target.RepositoryWindow, "Reload all repositories", Key.F5, () => LoadRepositories()),
-            new(CommandType.CollapseAllNodes, Target.RepositoryWindow, "Expand all repository nodes", Key.CursorRight.WithCtrl, ExpandAll),
+            new(CommandType.ExpandAllNodes, Target.RepositoryWindow, "Expand all repository nodes", Key.CursorRight.WithCtrl, ExpandAll),
             new(CommandType.CollapseAllNodes, Target.RepositoryWindow, "Collapse all repository nodes", Key.CursorLeft.WithCtrl, CollapseAll),
             new(CommandType.ToggleLogWindow, Target.RepositoryWindow | Target.LogWindow, "Toggle log window view", Key.L.WithCtrl, () => ToggleLogWindowVisibility()),
             new(CommandType.ResetLogWindow, Target.RepositoryWindow | Target.LogWindow, "Reset Log Window", Key.K.WithCtrl, ResetLogWindow),
@@ -631,7 +675,22 @@ internal partial class RepositoryManager : Window
             new(CommandType.ShowHelp, Target.RepositoryWindow | Target.LogWindow, "Show help", Key.H.WithAlt, ShowHelp)
         ];
 
-        var key = (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? Key.C : Key.Y).WithCtrl;
-        ActionableCommands.Insert(0, new(CommandType.CopyPathToClipboard, Target.RepositoryNode, "Copy repository path to clipboard", key, CopySelectedRepositoryPathToClipboard));
+        _repositoryWindowKeyMap.Clear();
+        _logWindowKeyMap.Clear();
+
+        foreach (var command in ActionableCommands)
+        {
+            if (command.Target.HasFlag(Target.RepositoryNode)
+                || command.Target.HasFlag(Target.BranchNode)
+                || command.Target.HasFlag(Target.RepositoryWindow))
+            {
+                _repositoryWindowKeyMap.TryAdd(command.Shortcut, command.Action);
+            }
+
+            if (command.Target.HasFlag(Target.LogWindow))
+            {
+                _logWindowKeyMap.TryAdd(command.Shortcut, command.Action);
+            }
+        }
     }
 }

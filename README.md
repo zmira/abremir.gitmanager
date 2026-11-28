@@ -1,4 +1,4 @@
-﻿# abremir.GitManager
+# abremir.GitManager
 
 A simple terminal UI app to help running git commands against multiple repositories, in bulk.
 
@@ -26,3 +26,7 @@ That is why this small console UI app was created.
 * [Kurukuru](https://github.com/mayuki/Kurukuru)
 * [libgit2sharp](https://github.com/libgit2/libgit2sharp)
 * [Terminal.Gui](https://github.com/gui-cs/Terminal.Gui)
+
+## Documentation
+
+* [Performance & Resource Optimizations](./docs/optimizations.md)
