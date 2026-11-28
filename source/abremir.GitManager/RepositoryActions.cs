@@ -7,11 +7,12 @@ namespace abremir.GitManager;
 
 internal static class RepositoryActions
 {
-    private static readonly ConcurrentDictionary<string, (string? Username, string? Password)> _credentials = new();
+    // Lazy<T> with ExecutionAndPublication ensures concurrent tasks for the same host invoke `git credential fill` only once.
+    private static readonly ConcurrentDictionary<string, Lazy<(string? Username, string? Password)>> _credentials = new(StringComparer.OrdinalIgnoreCase);
 
     internal static void Fetch(Repository repository)
     {
-        var remote = repository.Network.Remotes["origin"];
+        var remote = GetRemote(repository);
         var refSpecs = remote.FetchRefSpecs.Select(x => x.Specification);
 
         Commands.Fetch(repository, remote.Name, refSpecs, GetFetchOptions(), null);
@@ -28,90 +29,105 @@ internal static class RepositoryActions
 
     internal static List<ChangedItem> GetChanges(Repository repository)
     {
-        var treeChanges = repository.Diff.Compare<TreeChanges>(repository.Head.Tip.Tree, DiffTargets.Index | DiffTargets.WorkingDirectory);
-        var repositoryPatch = repository.Diff.Compare<Patch>(repository.Head.Tip.Tree, DiffTargets.Index | DiffTargets.WorkingDirectory);
+        using var repositoryPatch = repository.Diff.Compare<Patch>(repository.Head.Tip.Tree, DiffTargets.Index | DiffTargets.WorkingDirectory);
 
         List<ChangedItem> changedItems = [];
 
-        foreach (var treeChange in treeChanges)
+        foreach (var patchEntry in repositoryPatch)
         {
-            changedItems.Add(new(treeChange.Path, treeChange.Status, repositoryPatch.FirstOrDefault(patch => patch.Path == treeChange.Path)?.Patch ?? string.Empty));
+            changedItems.Add(new(patchEntry.Path, patchEntry.Status, patchEntry.Patch));
         }
 
         return changedItems;
+    }
+
+    private static Remote GetRemote(Repository repository)
+    {
+        var remoteName = repository.Head.RemoteName;
+        var remote = (!string.IsNullOrEmpty(remoteName) ? repository.Network.Remotes[remoteName] : null)
+            ?? repository.Network.Remotes["origin"]
+            ?? repository.Network.Remotes.FirstOrDefault();
+
+        return remote ?? throw new InvalidOperationException("No remote configured for repository.");
     }
 
     private static FetchOptions GetFetchOptions()
     {
         static Credentials CredentialsProvider(string url, string _, SupportedCredentialTypes __)
         {
-            var (Username, Password) = GetCredentials(url).GetAwaiter().GetResult();
+            var (username, password) = GetCredentials(url);
 
-            return new UsernamePasswordCredentials()
+            return new UsernamePasswordCredentials
             {
-                Username = Username,
-                Password = Password
+                Username = username,
+                Password = password
             };
         }
 
         return new FetchOptions { CredentialsProvider = CredentialsProvider, Prune = true, TagFetchMode = TagFetchMode.Auto };
     }
 
-    private static async Task<(string? Username, string? Password)> GetCredentials(string url)
+    private static (string? Username, string? Password) GetCredentials(string url)
     {
         var uri = new Uri(url);
 
-        if (!_credentials.ContainsKey(uri.Host))
+        var lazyCredentials = _credentials.GetOrAdd(
+            uri.Host,
+            _ => new Lazy<(string? Username, string? Password)>(
+                () => FetchCredentialsFromGit(uri),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+        return lazyCredentials.Value;
+    }
+
+    private static (string? Username, string? Password) FetchCredentialsFromGit(Uri uri)
+    {
+        var startInfo = new ProcessStartInfo
         {
-            var startInfo = new ProcessStartInfo
+            FileName = "git",
+            Arguments = "credential fill",
+            UseShellExecute = false,
+            WindowStyle = ProcessWindowStyle.Hidden,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true
+        };
+
+        using var process = new Process
+        {
+            StartInfo = startInfo
+        };
+
+        process.Start();
+
+        // Write query to stdin.
+        // For stdin to work we need to send \n instead of WriteLine
+        // We need to send empty line at the end
+        process.StandardInput.NewLine = "\n";
+        process.StandardInput.WriteLine($"protocol={uri.Scheme}");
+        process.StandardInput.WriteLine($"host={uri.Host}");
+        process.StandardInput.WriteLine($"path={uri.AbsolutePath}");
+        process.StandardInput.WriteLine();
+        process.StandardInput.Close();
+
+        // Get user/pass from stdout
+        string? username = null;
+        string? password = null;
+        string? line;
+        while ((line = process.StandardOutput.ReadLine()) is not null)
+        {
+            if (line.StartsWith("username=", StringComparison.OrdinalIgnoreCase))
             {
-                FileName = "git.exe",
-                Arguments = "credential fill",
-                UseShellExecute = false,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            var process = new Process
-            {
-                StartInfo = startInfo
-            };
-
-            process.Start();
-
-            // Write query to stdin.
-            // For stdin to work we need to send \n instead of WriteLine
-            // We need to send empty line at the end
-            process.StandardInput.NewLine = "\n";
-            await process.StandardInput.WriteLineAsync($"protocol={uri.Scheme}");
-            await process.StandardInput.WriteLineAsync($"host={uri.Host}");
-            await process.StandardInput.WriteLineAsync($"path={uri.AbsolutePath}");
-            await process.StandardInput.WriteLineAsync();
-
-            // Get user/pass from stdout
-            string? username = null;
-            string? password = null;
-            string? line;
-            while ((line = await process.StandardOutput.ReadLineAsync()) is not null)
-            {
-                if (line.StartsWith("username", StringComparison.OrdinalIgnoreCase))
-                {
-                    username = line[(line.IndexOf('=') + 1)..];
-                }
-                else if (line.StartsWith("password", StringComparison.OrdinalIgnoreCase))
-                {
-                    password = line[(line.IndexOf('=') + 1)..];
-                }
+                username = line[(line.IndexOf('=') + 1)..];
             }
-
-            await process.WaitForExitAsync();
-
-            _credentials.TryAdd(uri.Host, new(username, password));
+            else if (line.StartsWith("password=", StringComparison.OrdinalIgnoreCase))
+            {
+                password = line[(line.IndexOf('=') + 1)..];
+            }
         }
 
-        return _credentials[uri.Host];
+        process.WaitForExit();
+
+        return (username, password);
     }
 }

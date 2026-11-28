@@ -6,45 +6,51 @@ namespace abremir.GitManager;
 
 internal partial class RepositoryManager
 {
-    private int LoadRepositoriesHandler(string path, ProgressBar progress)
-    {
-        progress.Fraction = 0.25f;
+    // Cap concurrent network operations to avoid saturating connections or thread-pool workers.
+    private static readonly int NetworkMaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8);
 
+    private async Task<int> LoadRepositoriesHandler(string path, ProgressTracker progress)
+    {
+        progress.ReportProgress(0.25f);
+
+        _repositoryTree.SelectedObject = null;
         _repositoryTree.ClearObjects();
+        DisposeOriginalNodes();
 
         LogInfo($"Load all repositories from {path} - Started");
 
-        progress.Fraction = 0.5f;
+        progress.ReportProgress(0.5f);
 
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
+        var startTimestamp = Stopwatch.GetTimestamp();
 
-        var repos = RepositoryLister.ListRepos(path)
+        var repos = await Task.Run(() => RepositoryLister.ListRepos(path)
             .ConvertAll(repo => new RepositoryNode(repo))
-            .OrderBy(repo => repo.RepositoryName)
-            .ToList();
+            .OrderBy(repo => repo.RepositoryName, StringComparer.OrdinalIgnoreCase)
+            .ToList());
 
-        stopwatch.Stop();
+        var elapsed = Stopwatch.GetElapsedTime(startTimestamp);
 
-        progress.Fraction = 0.75f;
+        progress.ReportProgress(0.75f);
 
-        LogInfo($"Load repositories from {path} - Complete: {repos.Count} repositor{(repos.Count == 1 ? "y" : "ies")} in {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
+        LogInfo($"Load repositories from {path} - Complete: {repos.Count} repositor{(repos.Count == 1 ? "y" : "ies")} in {elapsed:hh\\:mm\\:ss\\.ffff}");
 
-        _repositoryTree.AddObjects(repos);
+        App!.Invoke(_ =>
+        {
+            _originalNodeList = repos;
+            _repositoryTree.AddObjects(repos);
+        });
 
-        progress.Fraction = 1f;
+        progress.ReportProgress(1f);
 
         return repos.Count;
     }
 
-    private Task<TimeSpan> PullForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressBar? progress = null, Action? filter = null, bool? split = false)
+    private async Task<TimeSpan> PullForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressTracker? progress = null, Action? filter = null, bool split = false)
     {
-        float fraction = 1f / (filter is not null ? 4 : 3) / (split is true ? 2 : 1);
-        progress?.Fraction += fraction;
+        float fraction = 1f / (filter is not null ? 4 : 3) / (split ? 2 : 1);
+        progress?.IncrementProgress(fraction);
 
-        var selected = repositoryTreeNode ?? _repositoryTree.SelectedObject;
-
-        var repositoryNode = GetRepositoryNode(selected);
+        var repositoryNode = GetRepositoryNode(repositoryTreeNode ?? _repositoryTree.SelectedObject);
 
         if (repositoryNode is null
             || repositoryNode.Status?.IsDirty == true
@@ -56,555 +62,455 @@ internal partial class RepositoryManager
                 LogError($"Pull for {repositoryNode.RepositoryName} - Error: Repository is dirty");
             }
 
-            if (split is false)
+            if (!split)
             {
-                progress?.Fraction = 1f;
+                progress?.ReportProgress(1f);
             }
 
-            return Task.FromResult(TimeSpan.Zero);
+            return TimeSpan.Zero;
         }
 
-        progress?.Fraction += fraction;
+        progress?.IncrementProgress(fraction);
 
-        repositoryNode!.HasError = false;
-        repositoryNode!.IsUpdating = true;
+        repositoryNode.HasError = false;
+        repositoryNode.IsUpdating = true;
+        RefreshTreeNode(repositoryNode);
 
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
+        var startTimestamp = Stopwatch.GetTimestamp();
 
         try
         {
-            RepositoryActions.Pull(repositoryNode!.Repository);
+            await Task.Run(() => RepositoryActions.Pull(repositoryNode.Repository));
         }
         catch (Exception ex)
         {
-            repositoryNode!.HasError = true;
-            repositoryNode!.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
+            repositoryNode.HasError = true;
+            repositoryNode.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
             LogError($"Pull for {repositoryNode.RepositoryName} - Error: {ex.Message}");
         }
         finally
         {
-            stopwatch.Stop();
-            repositoryNode!.IsUpdating = false;
+            var elapsed = Stopwatch.GetElapsedTime(startTimestamp);
+            repositoryNode.IsUpdating = false;
+            repositoryNode.Refresh();
 
-            progress?.Fraction += fraction;
+            progress?.IncrementProgress(fraction);
+            RefreshTreeNode(repositoryNode);
 
-            _repositoryTree.RefreshObject(repositoryNode);
-        }
-
-        if (!repositoryNode!.HasError)
-        {
-            LogInfo($"Pull for {repositoryNode.RepositoryName} - Complete: {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
+            if (!repositoryNode.HasError)
+            {
+                LogInfo($"Pull for {repositoryNode.RepositoryName} - Complete: {elapsed:hh\\:mm\\:ss\\.ffff}");
+            }
         }
 
         if (filter is not null)
         {
-            progress?.Fraction += fraction;
-
-            filter();
+            progress?.IncrementProgress(fraction);
+            App!.Invoke(_ => filter());
         }
 
-        if (split is false)
+        if (!split)
         {
-            progress?.Fraction = 1f;
+            progress?.ReportProgress(1f);
         }
 
-        return Task.FromResult(stopwatch.Elapsed);
+        return Stopwatch.GetElapsedTime(startTimestamp);
     }
 
-    private async Task PullForAllRepositoriesHandler(ProgressBar progress, Action? filter = null, bool? split = false)
+    private Task PullForAllRepositoriesHandler(ProgressTracker progress, Action? filter = null, bool split = false) =>
+        ExecuteForAllRepositoriesAsync(
+            "Pull",
+            progress,
+            NetworkMaxDegreeOfParallelism,
+            node => PullForSelectedRepositoryHandler(node),
+            filter,
+            split);
+
+    private async Task<TimeSpan> FetchForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressTracker? progress = null, bool split = false)
     {
-        float fraction = 0.2f / (filter is not null ? 3 : 2) / (split is true ? 2 : 1);
-        progress.Fraction += fraction;
+        float fraction = 1f / 3 / (split ? 2 : 1);
+        progress?.IncrementProgress(fraction);
 
-        LogInfo("Pull for all repositories - Started");
-
-        List<Task> tasks = [];
-
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
-
-        foreach (var repositoryNode in _repositoryTree.Objects ?? [])
-        {
-            if (repositoryNode is null
-                || repositoryNode is not RepositoryNode)
-            {
-                continue;
-            }
-
-            tasks.Add(Task.Run(async () => await PullForSelectedRepositoryHandler(repositoryNode)));
-        }
-
-        progress.Fraction += fraction;
-
-        if (tasks.Count is 0)
-        {
-            LogInfo("Pull for all repositories - Skipped");
-
-            if (split is false)
-            {
-                progress.Fraction = 1f;
-            }
-
-            return;
-        }
-
-        float fraction2 = ((1f / (split is true ? 2 : 1)) - (fraction * 2) - (filter is not null ? fraction : 0f)) / tasks.Count;
-
-        try
-        {
-            await foreach (Task<TimeSpan> completedTask in Task.WhenEach(tasks))
-            {
-                _ = await completedTask;
-                progress.Fraction += fraction2;
-            }
-
-            stopwatch.Stop();
-
-            LogInfo($"Pull for all repositories - Complete: {_repositoryTree.Objects?.Count() ?? 0} repositories in {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
-        }
-        catch (Exception ex)
-        {
-            LogError($"Pull for all repositories - Error: {ex.Message}");
-        }
-
-        if (filter is not null)
-        {
-            progress.Fraction += fraction;
-
-            filter();
-        }
-
-        if (split is false)
-        {
-            progress.Fraction = 1f;
-        }
-    }
-
-    private Task<TimeSpan> FetchForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressBar? progress = null, bool? split = false)
-    {
-        float fraction = 1f / 3 / (split is true ? 2 : 1);
-        progress?.Fraction += fraction;
-
-        var selected = repositoryTreeNode ?? _repositoryTree.SelectedObject;
-
-        var repositoryNode = GetRepositoryNode(selected);
+        var repositoryNode = GetRepositoryNode(repositoryTreeNode ?? _repositoryTree.SelectedObject);
 
         if (repositoryNode is null)
         {
-            if (split is false)
+            if (!split)
             {
-                progress?.Fraction = 1f;
+                progress?.ReportProgress(1f);
             }
 
-            return Task.FromResult(TimeSpan.Zero);
+            return TimeSpan.Zero;
         }
 
-        progress?.Fraction += fraction;
+        progress?.IncrementProgress(fraction);
 
-        repositoryNode!.HasError = false;
-        repositoryNode!.IsUpdating = true;
+        repositoryNode.HasError = false;
+        repositoryNode.IsUpdating = true;
+        RefreshTreeNode(repositoryNode);
 
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
+        var startTimestamp = Stopwatch.GetTimestamp();
 
         try
         {
-            RepositoryActions.Fetch(repositoryNode!.Repository);
+            await Task.Run(() => RepositoryActions.Fetch(repositoryNode.Repository));
         }
         catch (Exception ex)
         {
-            repositoryNode!.HasError = true;
-            repositoryNode!.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
+            repositoryNode.HasError = true;
+            repositoryNode.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
             LogError($"Fetch for {repositoryNode.RepositoryName} - Error: {ex.Message}");
         }
         finally
         {
-            stopwatch.Stop();
-            repositoryNode!.IsUpdating = false;
+            var elapsed = Stopwatch.GetElapsedTime(startTimestamp);
+            repositoryNode.IsUpdating = false;
+            repositoryNode.Refresh();
 
-            progress?.Fraction += fraction;
+            progress?.IncrementProgress(fraction);
+            RefreshTreeNode(repositoryNode);
 
-            _repositoryTree.RefreshObject(repositoryNode);
+            if (!repositoryNode.HasError)
+            {
+                LogInfo($"Fetch for {repositoryNode.RepositoryName} - Complete: {elapsed:hh\\:mm\\:ss\\.ffff}");
+            }
         }
 
-        if (!repositoryNode!.HasError)
+        if (!split)
         {
-            LogInfo($"Fetch for {repositoryNode.RepositoryName} - Complete: {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
+            progress?.ReportProgress(1f);
         }
 
-        if (split is false)
-        {
-            progress?.Fraction = 1f;
-        }
-
-        return Task.FromResult(stopwatch.Elapsed);
+        return Stopwatch.GetElapsedTime(startTimestamp);
     }
 
-    private async Task FetchForAllRepositoriesHandler(ProgressBar progress, bool? split = false)
-    {
-        float fraction = 0.2f / (split is true ? 2 : 1);
-        progress.Fraction += fraction;
+    private Task FetchForAllRepositoriesHandler(ProgressTracker progress, bool split = false) =>
+        ExecuteForAllRepositoriesAsync(
+            "Fetch",
+            progress,
+            NetworkMaxDegreeOfParallelism,
+            node => FetchForSelectedRepositoryHandler(node),
+            split: split);
 
-        LogInfo("Fetch for all repositories - Started");
-
-        List<Task> tasks = [];
-
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
-
-        foreach (var repositoryNode in _repositoryTree.Objects ?? [])
-        {
-            if (repositoryNode is null
-                || repositoryNode is not RepositoryNode)
-            {
-                continue;
-            }
-
-            tasks.Add(Task.Run(async () => await FetchForSelectedRepositoryHandler(repositoryNode)));
-        }
-
-        progress.Fraction += fraction;
-
-        if (tasks.Count is 0)
-        {
-            LogInfo("Fetch for all repositories - Skipped");
-
-            if (split is false)
-            {
-                progress.Fraction = 1f;
-            }
-
-            return;
-        }
-
-        fraction = ((1f / (split is true ? 2 : 1)) - progress.Fraction) / tasks.Count;
-
-        try
-        {
-            await foreach (Task<TimeSpan> completedTask in Task.WhenEach(tasks))
-            {
-                _ = await completedTask;
-                progress.Fraction += fraction;
-            }
-
-            stopwatch.Stop();
-
-            LogInfo($"Fetch for all repositories - Complete: {_repositoryTree.Objects?.Count() ?? 0} repositories in {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
-        }
-        catch (Exception ex)
-        {
-            LogError($"Fetch for all repositories - Error: {ex.Message}");
-        }
-
-        if (split is false)
-        {
-            progress.Fraction = 1f;
-        }
-    }
-
-    private Task<TimeSpan> RetrieveStatusForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressBar? progress = null)
+    private async Task<TimeSpan> RetrieveStatusForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressTracker? progress = null)
     {
         const float fraction = 1f / 3;
-        progress?.Fraction += fraction;
+        progress?.IncrementProgress(fraction);
 
-        var selected = repositoryTreeNode ?? _repositoryTree.SelectedObject;
-
-        var repositoryNode = GetRepositoryNode(selected);
+        var repositoryNode = GetRepositoryNode(repositoryTreeNode ?? _repositoryTree.SelectedObject);
 
         if (repositoryNode is null)
         {
-            progress?.Fraction = 1f;
-
-            return Task.FromResult(TimeSpan.Zero);
+            progress?.ReportProgress(1f);
+            return TimeSpan.Zero;
         }
 
-        progress?.Fraction += fraction;
+        progress?.IncrementProgress(fraction);
 
-        repositoryNode!.HasError = false;
-        repositoryNode!.IsUpdating = true;
+        repositoryNode.HasError = false;
+        repositoryNode.IsUpdating = true;
+        RefreshTreeNode(repositoryNode);
 
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
+        var startTimestamp = Stopwatch.GetTimestamp();
 
         try
         {
-            repositoryNode.Status = RepositoryActions.RetrieveStatus(repositoryNode.Repository);
+            repositoryNode.Status = await Task.Run(() => RepositoryActions.RetrieveStatus(repositoryNode.Repository));
         }
         catch (Exception ex)
         {
-            repositoryNode!.HasError = true;
-            repositoryNode!.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
+            repositoryNode.HasError = true;
+            repositoryNode.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
             LogError($"Retrieve status for {repositoryNode.RepositoryName} - Error: {ex.Message}");
         }
         finally
         {
-            stopwatch.Stop();
-            repositoryNode!.IsUpdating = false;
+            var elapsed = Stopwatch.GetElapsedTime(startTimestamp);
+            repositoryNode.IsUpdating = false;
+            repositoryNode.Refresh();
 
-            progress?.Fraction += fraction;
+            progress?.IncrementProgress(fraction);
+            RefreshTreeNode(repositoryNode);
 
-            _repositoryTree.RefreshObject(repositoryNode);
+            if (!repositoryNode.HasError)
+            {
+                LogInfo($"Retrieve status for {repositoryNode.RepositoryName} - Completed: {elapsed:hh\\:mm\\:ss\\.ffff}");
+            }
         }
 
-        if (!repositoryNode!.HasError)
-        {
-            LogInfo($"Retrieve status for {repositoryNode.RepositoryName} - Completed: {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
-        }
+        progress?.ReportProgress(1f);
 
-        progress?.Fraction = 1f;
-
-        return Task.FromResult(stopwatch.Elapsed);
+        return Stopwatch.GetElapsedTime(startTimestamp);
     }
 
-    private async Task RetrieveStatusForAllRepositoriesHandler(ProgressBar progress)
+    private Task RetrieveStatusForAllRepositoriesHandler(ProgressTracker progress) =>
+        ExecuteForAllRepositoriesAsync(
+            "Retrieve status",
+            progress,
+            Environment.ProcessorCount,
+            node => RetrieveStatusForSelectedRepositoryHandler(node));
+
+    private async Task ExecuteForAllRepositoriesAsync(
+        string operationName,
+        ProgressTracker progress,
+        int maxDegreeOfParallelism,
+        Func<RepositoryNode, Task> operation,
+        Action? filter = null,
+        bool split = false)
     {
-        float fraction = 0.1f;
-        progress.Fraction += fraction;
+        float phaseFraction = 0.2f / (filter is not null ? 3 : 2) / (split ? 2 : 1);
+        progress.IncrementProgress(phaseFraction);
 
-        LogInfo("Retrieve status for all repositories - Started");
+        LogInfo($"{operationName} for all repositories - Started");
 
-        List<Task> tasks = [];
+        var repositoryNodes = (_repositoryTree.Objects ?? []).OfType<RepositoryNode>().ToList();
 
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
+        progress.IncrementProgress(phaseFraction);
 
-        foreach (var repositoryNode in _repositoryTree.Objects ?? [])
+        if (repositoryNodes.Count is 0)
         {
-            if (repositoryNode is null
-                || repositoryNode is not RepositoryNode)
+            LogInfo($"{operationName} for all repositories - Skipped");
+
+            if (!split)
             {
-                continue;
+                progress.ReportProgress(1f);
             }
-
-            tasks.Add(Task.Run(async () => await RetrieveStatusForSelectedRepositoryHandler(repositoryNode)));
-        }
-
-        progress.Fraction += fraction;
-
-        if (tasks.Count is 0)
-        {
-            LogInfo("Retrieve status for all repositories - Skipped");
-
-            progress.Fraction = 1f;
 
             return;
         }
 
-        fraction = (1f - progress.Fraction) / tasks.Count;
+        float perRepoFraction = ((1f / (split ? 2 : 1)) - (phaseFraction * 2) - (filter is not null ? phaseFraction : 0f)) / repositoryNodes.Count;
+        var startTimestamp = Stopwatch.GetTimestamp();
 
         try
         {
-            await foreach (Task<TimeSpan> completedTask in Task.WhenEach(tasks))
-            {
-                _ = await completedTask;
-                progress.Fraction += fraction;
-            }
+            await Parallel.ForEachAsync(
+                repositoryNodes,
+                new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism },
+                async (repositoryNode, _) =>
+                {
+                    await operation(repositoryNode);
+                    progress.IncrementProgress(perRepoFraction);
+                });
 
-            stopwatch.Stop();
-
-            LogInfo($"Retrieve status for all repositories - Complete: {_repositoryTree.Objects?.Count() ?? 0} repositories in {stopwatch.Elapsed:hh\\:mm\\:ss\\.ffff}");
+            var elapsed = Stopwatch.GetElapsedTime(startTimestamp);
+            LogInfo($"{operationName} for all repositories - Complete: {repositoryNodes.Count} repositories in {elapsed:hh\\:mm\\:ss\\.ffff}");
         }
         catch (Exception ex)
         {
-            LogError($"Retrieve status for all repositories - Error: {ex.Message}");
+            LogError($"{operationName} for all repositories - Error: {ex.Message}");
         }
 
-        progress.Fraction = 1f;
+        if (filter is not null)
+        {
+            progress.IncrementProgress(phaseFraction);
+            App!.Invoke(_ => filter());
+        }
+
+        if (!split)
+        {
+            progress.ReportProgress(1f);
+        }
     }
 
-    private Task CheckoutSelectedBranchHandler(ProgressBar? progress)
+    private async Task CheckoutSelectedBranchHandler(ProgressTracker progress)
     {
         const float fraction = 1f / 5;
-        progress?.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         var selectedNode = _repositoryTree.SelectedObject;
 
-        if (selectedNode is not BranchNode
+        if (selectedNode is not BranchNode branchNode
             || !_repositoryTree.IsExpanded(_repositoryTree.GetParent(selectedNode))
-            || (selectedNode as BranchNode)!.IsCurrentRepositoryHead)
+            || branchNode.IsCurrentRepositoryHead)
         {
-            if (selectedNode is BranchNode { IsCurrentRepositoryHead: true })
+            if (selectedNode is BranchNode { IsCurrentRepositoryHead: true } headBranch)
             {
-                LogError($"Checkout branch {(selectedNode as BranchNode)!.FriendlyName} - Error: Branch already checked-out");
+                LogError($"Checkout branch {headBranch.FriendlyName} - Error: Branch already checked-out");
             }
 
-            progress?.Fraction = 1f;
-
-            return Task.CompletedTask;
+            progress.ReportProgress(1f);
+            return;
         }
 
-        progress?.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         var repositoryNode = GetRepositoryNode(selectedNode);
 
         if (repositoryNode is null)
         {
-            progress?.Fraction = 1f;
-
-            return Task.CompletedTask;
+            progress.ReportProgress(1f);
+            return;
         }
 
-        progress?.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
-        repositoryNode!.HasError = false;
+        repositoryNode.HasError = false;
 
-        var branch = repositoryNode.Repository.Branches.First(branch => branch.FriendlyName == (selectedNode as BranchNode)!.FriendlyName);
+        var branch = repositoryNode.Repository.Branches[branchNode.FriendlyName];
+        if (branch is null)
+        {
+            progress.ReportProgress(1f);
+            return;
+        }
 
-        progress?.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         try
         {
-            LibGit2Sharp.Commands.Checkout(repositoryNode.Repository, branch);
+            await Task.Run(() => LibGit2Sharp.Commands.Checkout(repositoryNode.Repository, branch));
 
             LogInfo($"Checkout branch {branch.FriendlyName} - Completed");
         }
         catch (Exception ex)
         {
-            repositoryNode!.HasError = true;
-            repositoryNode!.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
+            repositoryNode.HasError = true;
+            repositoryNode.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
             LogError($"Checkout branch {branch.FriendlyName} - Error: {ex.Message}");
         }
         finally
         {
-            progress?.Fraction += fraction;
-            _repositoryTree.RefreshObject(repositoryNode);
+            repositoryNode.Refresh();
+            progress.IncrementProgress(fraction);
+            RefreshTreeNode(repositoryNode);
         }
 
-        progress?.Fraction = 1f;
-
-        return Task.CompletedTask;
+        progress.ReportProgress(1f);
     }
 
-    private Task DeleteSelectedBranchHandler(ProgressBar progress)
+    private async Task DeleteSelectedBranchHandler(ProgressTracker progress)
     {
         const float fraction = 1f / 5;
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         var selectedNode = _repositoryTree.SelectedObject;
 
-        if (selectedNode is not BranchNode
-            || _repositoryTree.IsExpanded(_repositoryTree.GetParent(selectedNode)) == false
-            || (selectedNode as BranchNode)!.IsCurrentRepositoryHead)
+        if (selectedNode is not BranchNode branchNode
+            || !_repositoryTree.IsExpanded(_repositoryTree.GetParent(selectedNode))
+            || branchNode.IsCurrentRepositoryHead)
         {
-            if (selectedNode is BranchNode { IsCurrentRepositoryHead: true })
+            if (selectedNode is BranchNode { IsCurrentRepositoryHead: true } headBranch)
             {
-                LogError($"Delete branch {(selectedNode as BranchNode)!.FriendlyName} - Error: Cannot delete branch while it is the repository HEAD");
+                LogError($"Delete branch {headBranch.FriendlyName} - Error: Cannot delete branch while it is the repository HEAD");
             }
 
-            progress.Fraction = 1f;
-
-            return Task.CompletedTask;
+            progress.ReportProgress(1f);
+            return;
         }
 
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         var repositoryNode = GetRepositoryNode(selectedNode);
 
         if (repositoryNode is null)
         {
-            progress.Fraction = 1f;
-
-            return Task.CompletedTask;
+            progress.ReportProgress(1f);
+            return;
         }
 
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
-        repositoryNode!.HasError = false;
+        repositoryNode.HasError = false;
 
-        var branch = repositoryNode.Repository.Branches.First(branch => branch.FriendlyName == (selectedNode as BranchNode)!.FriendlyName);
+        var branch = repositoryNode.Repository.Branches[branchNode.FriendlyName];
+        if (branch is null)
+        {
+            progress.ReportProgress(1f);
+            return;
+        }
 
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         try
         {
-            repositoryNode.Repository.Branches.Remove(branch);
+            await Task.Run(() => repositoryNode.Repository.Branches.Remove(branch));
 
             LogInfo($"Delete branch {branch.FriendlyName} - Completed");
         }
         catch (Exception ex)
         {
-            repositoryNode!.HasError = true;
-            repositoryNode!.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
+            repositoryNode.HasError = true;
+            repositoryNode.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
             LogError($"Delete branch {branch.FriendlyName} - Error: {ex.Message}");
         }
         finally
         {
-            progress.Fraction += fraction;
-
-            _repositoryTree.RefreshObject(repositoryNode);
+            repositoryNode.Refresh();
+            progress.IncrementProgress(fraction);
+            RefreshTreeNode(repositoryNode);
         }
 
-        progress.Fraction = 1f;
-
-        return Task.CompletedTask;
+        progress.ReportProgress(1f);
     }
 
-    private Task ResetSelectedBranchHandler(ProgressBar progress, Action? filter = null)
+    private async Task ResetSelectedBranchHandler(ProgressTracker progress, Action? filter = null)
     {
         float fraction = 1f / (filter is null ? 5 : 6);
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         var selectedNode = _repositoryTree.SelectedObject;
 
-        if (selectedNode is not BranchNode
+        if (selectedNode is not BranchNode branchNode
             || !_repositoryTree.IsExpanded(_repositoryTree.GetParent(selectedNode))
-            || !(selectedNode as BranchNode)!.IsCurrentRepositoryHead)
+            || !branchNode.IsCurrentRepositoryHead)
         {
-            progress.Fraction = 1f;
-
-            return Task.CompletedTask;
+            progress.ReportProgress(1f);
+            return;
         }
 
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         var repositoryNode = GetRepositoryNode(selectedNode);
 
         if (repositoryNode is null)
         {
-            progress.Fraction = 1f;
-
-            return Task.CompletedTask;
+            progress.ReportProgress(1f);
+            return;
         }
 
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
-        repositoryNode!.HasError = false;
+        repositoryNode.HasError = false;
 
-        var branch = repositoryNode.Repository.Branches.First(branch => branch.FriendlyName == (selectedNode as BranchNode)!.FriendlyName);
+        var branch = repositoryNode.Repository.Branches[branchNode.FriendlyName];
+        if (branch is null)
+        {
+            progress.ReportProgress(1f);
+            return;
+        }
 
-        progress.Fraction += fraction;
+        progress.IncrementProgress(fraction);
 
         try
         {
-            RepositoryActions.Reset(repositoryNode.Repository, branch.Tip);
-            repositoryNode.Status = RepositoryActions.RetrieveStatus(repositoryNode.Repository);
+            await Task.Run(() =>
+            {
+                RepositoryActions.Reset(repositoryNode.Repository, branch.Tip);
+                repositoryNode.Status = RepositoryActions.RetrieveStatus(repositoryNode.Repository);
+            });
 
             LogInfo($"Reset branch {branch.FriendlyName} - Completed");
         }
         catch (Exception ex)
         {
-            repositoryNode!.HasError = true;
-            repositoryNode!.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
+            repositoryNode.HasError = true;
+            repositoryNode.ErrorMessage = GetTrimmedErrorMessage(ex.Message);
             LogError($"Reset branch {branch.FriendlyName} - Error: {ex.Message}");
         }
         finally
         {
-            progress.Fraction += fraction;
-
-            _repositoryTree.RefreshObject(repositoryNode);
+            repositoryNode.Refresh();
+            progress.IncrementProgress(fraction);
+            RefreshTreeNode(repositoryNode);
         }
 
         if (filter is not null)
         {
-            progress.Fraction += fraction;
-
-            filter();
+            progress.IncrementProgress(fraction);
+            App!.Invoke(_ => filter());
         }
 
-        progress.Fraction = 1f;
-
-        return Task.CompletedTask;
+        progress.ReportProgress(1f);
     }
 
     private void CopySelectedRepositoryPathToClipboardHandler()
@@ -619,27 +525,27 @@ internal partial class RepositoryManager
         App!.Clipboard?.TrySetClipboardData(Path.GetDirectoryName(repositoryNode.Repository.Info.WorkingDirectory)!);
     }
 
-    private static string GetTrimmedErrorMessage(string errorMessage)
-    {
-        return errorMessage.Length <= 50
+    private void RefreshTreeNode(RepositoryNode repositoryNode) =>
+        App?.Invoke(_ => _repositoryTree.RefreshObject(repositoryNode));
+
+    private static string GetTrimmedErrorMessage(string errorMessage) =>
+        errorMessage.Length <= 50
             ? errorMessage
             : errorMessage[..47] + "...";
-    }
 
     private RepositoryNode? GetRepositoryNode(ITreeNode? treeNode)
     {
-        if (treeNode is RepositoryNode)
+        if (treeNode is RepositoryNode repositoryNode)
         {
-            return treeNode as RepositoryNode;
+            return repositoryNode;
         }
 
-        if (treeNode is not BranchNode
-            || !_repositoryTree.IsExpanded(_repositoryTree.GetParent(treeNode)))
+        if (treeNode is not BranchNode)
         {
             return null;
         }
 
         var parent = _repositoryTree.GetParent(treeNode);
-        return parent as RepositoryNode;
+        return _repositoryTree.IsExpanded(parent) ? parent as RepositoryNode : null;
     }
 }

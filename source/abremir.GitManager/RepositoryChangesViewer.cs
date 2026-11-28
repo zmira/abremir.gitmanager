@@ -32,7 +32,7 @@ internal class RepositoryChangesViewer : Dialog
             Y = Pos.Bottom(treeChangesList),
             Width = Dim.Fill(),
             Height = Dim.Fill(1),
-            Text = changedItems.Any() ? changedItems.First().Patch : string.Empty,
+            Text = changedItems.Count > 0 ? changedItems[0].Patch : string.Empty,
             Language = "diff",
             BorderStyle = LineStyle.Rounded,
             SchemeName = "Base",
@@ -49,6 +49,12 @@ internal class RepositoryChangesViewer : Dialog
         AddButton(closeButton);
 
         closeButton.Accepting += (s, _) => (s as View)?.App!.RequestStop();
-        treeChangesList.ValueChanged += (_, valueChangedEvent) => patchView.Text = changedItems[valueChangedEvent.NewValue ?? 0].Patch;
+        treeChangesList.ValueChanged += (_, valueChangedEvent) =>
+        {
+            var index = valueChangedEvent.NewValue ?? -1;
+            patchView.Text = index >= 0 && index < changedItems.Count
+                ? changedItems[index].Patch
+                : string.Empty;
+        };
     }
 }

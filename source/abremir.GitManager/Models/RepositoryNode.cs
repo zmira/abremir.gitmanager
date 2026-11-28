@@ -3,40 +3,125 @@ using Terminal.Gui.Views;
 
 namespace abremir.GitManager.Models;
 
-internal class RepositoryNode(Repository repository) : TreeNode
+/// <summary>
+/// Represents a git repository in the tree, caching its formatted label and branch children
+/// across UI redraws and owning the underlying <see cref="LibGit2Sharp.Repository"/> lifetime.
+/// </summary>
+internal sealed class RepositoryNode : TreeNode, IDisposable
 {
-    public string RepositoryName { get; } = Path.GetFileName(Path.GetDirectoryName(repository.Info.WorkingDirectory))!;
-    public Repository Repository { get; } = repository;
-    public RepositoryStatus? Status { get; set; }
-    public bool IsUpdating { get; set; }
-    public bool HasError { get; set; }
-    public string ErrorMessage { get; set; } = string.Empty;
+    private bool _currentRepositoryHeadIsBehind;
+    private IList<ITreeNode> _children = [];
+    private string _text = string.Empty;
+    private RepositoryStatus? _status;
+    private bool _isUpdating;
+    private bool _hasError;
+    private string _errorMessage = string.Empty;
+    private bool _disposed;
 
-    public bool CurrentRepositoryHeadIsBehind =>
-        Repository.Branches.FirstOrDefault(branch => branch.IsCurrentRepositoryHead)?.TrackingDetails.BehindBy > 0;
+    public RepositoryNode(Repository repository)
+    {
+        Repository = repository;
+        RepositoryName = Path.GetFileName(Path.GetDirectoryName(repository.Info.WorkingDirectory))!;
+        Refresh();
+    }
 
-    public override IList<ITreeNode> Children =>
-        [.. GetBranches().Cast<ITreeNode>()];
+    public string RepositoryName { get; }
+    public Repository Repository { get; }
 
-    public override string Text =>
-        $"{RepositoryName}{(CurrentRepositoryHeadIsBehind ? " ↓" : string.Empty)}{(Status?.IsDirty == true ? " *" : string.Empty)}{(IsUpdating ? " ♦" : string.Empty)}{(HasError ? $" [{ErrorMessage}]" : string.Empty)}";
+    public RepositoryStatus? Status
+    {
+        get => _status;
+        set
+        {
+            _status = value;
+            UpdateText();
+        }
+    }
 
-    private List<BranchNode> GetBranches() =>
-        Repository?.Branches
+    public bool IsUpdating
+    {
+        get => _isUpdating;
+        set
+        {
+            _isUpdating = value;
+            UpdateText();
+        }
+    }
+
+    public bool HasError
+    {
+        get => _hasError;
+        set
+        {
+            _hasError = value;
+            UpdateText();
+        }
+    }
+
+    public string ErrorMessage
+    {
+        get => _errorMessage;
+        set
+        {
+            _errorMessage = value;
+            UpdateText();
+        }
+    }
+
+    public bool CurrentRepositoryHeadIsBehind => _currentRepositoryHeadIsBehind;
+
+    public override IList<ITreeNode> Children => _children;
+
+    public override string Text => _text;
+
+    public void Refresh()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var head = Repository.Head;
+        var isBehind = head?.TrackingDetails.BehindBy > 0;
+        var branches = BuildBranches();
+
+        _currentRepositoryHeadIsBehind = isBehind;
+        _children = branches;
+        UpdateText();
+    }
+
+    public void UpdateText()
+    {
+        _text = $"{RepositoryName}{(_currentRepositoryHeadIsBehind ? " ↓" : string.Empty)}{(_status?.IsDirty == true ? " *" : string.Empty)}{(_isUpdating ? " ♦" : string.Empty)}{(_hasError ? $" [{_errorMessage}]" : string.Empty)}";
+    }
+
+    private List<ITreeNode> BuildBranches()
+    {
+        BranchStatus? headStatus = _status is not null
+            ? new BranchStatus(_status.IsDirty, _status.Added.Count(), _status.Modified.Count(), _status.Removed.Count())
+            : null;
+
+        return Repository.Branches
             .Where(branch => !branch.IsRemote)
             .OrderByDescending(branch => branch.IsCurrentRepositoryHead ? 1 : 0)
             .ThenBy(branch => branch.FriendlyName)
-            .Select(branch =>
-            {
-                return new BranchNode(branch.FriendlyName)
-                {
-                    IsCurrentRepositoryHead = branch.IsCurrentRepositoryHead,
-                    IsGone = branch.TrackedBranch?.Tip is null,
-                    Status = branch.IsCurrentRepositoryHead && Status is not null
-                        ? new BranchStatus(Status.IsDirty, Status.Added.Count(), Status.Modified.Count(), Status.Removed.Count())
-                        : default,
-                    TrackingDetails = new BranchTrackingDetails(branch.TrackingDetails.BehindBy, branch.TrackingDetails.AheadBy)
-                };
-            })
-            .ToList() ?? [];
+            .Select<Branch, ITreeNode>(branch => new BranchNode(
+                branch.FriendlyName,
+                branch.IsCurrentRepositoryHead,
+                branch.TrackedBranch?.Tip is null,
+                branch.IsCurrentRepositoryHead ? headStatus : null,
+                new BranchTrackingDetails(branch.TrackingDetails.BehindBy, branch.TrackingDetails.AheadBy)))
+            .ToList();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Repository.Dispose();
+    }
 }

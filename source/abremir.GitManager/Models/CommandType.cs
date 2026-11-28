@@ -5,6 +5,8 @@ internal enum CommandType
     CopyPathToClipboard,
     CheckoutSelectedBranch,
     DeleteSelectedBranch,
+    ExpandSelectedNode,
+    CollapseSelectedNode,
     ExpandAllNodes,
     CollapseAllNodes,
     FetchForSelectedRepository,
