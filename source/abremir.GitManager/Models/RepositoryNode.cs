@@ -10,7 +10,7 @@ namespace abremir.GitManager.Models;
 internal sealed class RepositoryNode : TreeNode, IDisposable
 {
     private bool _currentRepositoryHeadIsBehind;
-    private IList<ITreeNode> _children = [];
+    private IList<ITreeNode>? _children;
     private string _text = string.Empty;
     private RepositoryStatus? _status;
     private bool _isUpdating;
@@ -70,7 +70,26 @@ internal sealed class RepositoryNode : TreeNode, IDisposable
 
     public bool CurrentRepositoryHeadIsBehind => _currentRepositoryHeadIsBehind;
 
-    public override IList<ITreeNode> Children => _children;
+    // Lazily build branch nodes on first access so collapsed repositories incur no branch allocation cost on load/refresh.
+    public override IList<ITreeNode> Children
+    {
+        get
+        {
+            if (_disposed)
+            {
+                return [];
+            }
+
+            var children = Volatile.Read(ref _children);
+            if (children is null)
+            {
+                children = BuildBranches();
+                Volatile.Write(ref _children, children);
+            }
+
+            return children;
+        }
+    }
 
     public override string Text => _text;
 
@@ -83,10 +102,9 @@ internal sealed class RepositoryNode : TreeNode, IDisposable
 
         var head = Repository.Head;
         var isBehind = head?.TrackingDetails.BehindBy > 0;
-        var branches = BuildBranches();
 
         _currentRepositoryHeadIsBehind = isBehind;
-        _children = branches;
+        Volatile.Write(ref _children, null);
         UpdateText();
     }
 

@@ -11,8 +11,11 @@ namespace abremir.GitManager;
 /// </summary>
 internal class ProgressTracker : Dialog
 {
+    private const float UiReportThreshold = 0.01f;
+
     private readonly ProgressBar _progressBar;
     private float _fraction;
+    private float _lastReportedUiFraction;
 
     public ProgressTracker(CommandType commandType, Func<ProgressTracker, Task> trackerAction)
     {
@@ -56,7 +59,7 @@ internal class ProgressTracker : Dialog
     {
         var clamped = Math.Clamp(fraction, 0f, 1f);
         Volatile.Write(ref _fraction, clamped);
-        App?.Invoke(_ => _progressBar.Fraction = clamped);
+        UpdateProgressBar(clamped);
     }
 
     public void IncrementProgress(float delta)
@@ -69,6 +72,19 @@ internal class ProgressTracker : Dialog
         }
         while (Interlocked.CompareExchange(ref _fraction, computedValue, initialValue) != initialValue);
 
-        App?.Invoke(_ => _progressBar.Fraction = computedValue);
+        UpdateProgressBar(computedValue);
+    }
+
+    private void UpdateProgressBar(float fraction)
+    {
+        // Throttle UI-thread dispatches to >= 1% steps (or boundary values) to avoid flooding the main loop.
+        var lastReported = Volatile.Read(ref _lastReportedUiFraction);
+        if (fraction is > 0f and < 1f && MathF.Abs(fraction - lastReported) < UiReportThreshold)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _lastReportedUiFraction, fraction);
+        App?.Invoke(_ => _progressBar.Fraction = fraction);
     }
 }

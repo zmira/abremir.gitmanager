@@ -124,7 +124,8 @@ internal partial class RepositoryManager
             NetworkMaxDegreeOfParallelism,
             node => PullForSelectedRepositoryHandler(node),
             filter,
-            split);
+            split,
+            predicate: node => node.CurrentRepositoryHeadIsBehind && !node.HasError);
 
     private async Task<TimeSpan> FetchForSelectedRepositoryHandler(ITreeNode? repositoryTreeNode = null, ProgressTracker? progress = null, bool split = false)
     {
@@ -256,14 +257,21 @@ internal partial class RepositoryManager
         int maxDegreeOfParallelism,
         Func<RepositoryNode, Task> operation,
         Action? filter = null,
-        bool split = false)
+        bool split = false,
+        Func<RepositoryNode, bool>? predicate = null)
     {
         float phaseFraction = 0.2f / (filter is not null ? 3 : 2) / (split ? 2 : 1);
         progress.IncrementProgress(phaseFraction);
 
         LogInfo($"{operationName} for all repositories - Started");
 
-        var repositoryNodes = (_repositoryTree.Objects ?? []).OfType<RepositoryNode>().ToList();
+        var query = (_repositoryTree.Objects ?? []).OfType<RepositoryNode>();
+        if (predicate is not null)
+        {
+            query = query.Where(predicate);
+        }
+
+        var repositoryNodes = query.ToList();
 
         progress.IncrementProgress(phaseFraction);
 

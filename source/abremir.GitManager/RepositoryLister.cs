@@ -32,16 +32,15 @@ internal static class RepositoryLister
 
         ConcurrentBag<Repository> repositories = [];
 
-        var topLevelDirectories = GetCandidateSubdirectories(baseFolder);
         Parallel.ForEach(
-            topLevelDirectories,
+            GetCandidateSubdirectories(baseFolder),
             new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount },
-            directory => ScanDirectory(directory, repositories));
+            directory => ScanDirectory(directory, repositories, depth: 0));
 
         return [.. repositories];
     }
 
-    private static void ScanDirectory(string folder, ConcurrentBag<Repository> repositories)
+    private static void ScanDirectory(string folder, ConcurrentBag<Repository> repositories, int depth)
     {
         var gitMarker = Path.Combine(folder, ".git");
         if (Directory.Exists(gitMarker) || File.Exists(gitMarker))
@@ -54,9 +53,20 @@ internal static class RepositoryLister
             return;
         }
 
-        foreach (var subdirectory in GetCandidateSubdirectories(folder))
+        // Parallelize shallow levels so nested folder hierarchies still utilize all cores.
+        if (depth < 2)
         {
-            ScanDirectory(subdirectory, repositories);
+            Parallel.ForEach(
+                GetCandidateSubdirectories(folder),
+                new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount },
+                subdirectory => ScanDirectory(subdirectory, repositories, depth + 1));
+        }
+        else
+        {
+            foreach (var subdirectory in GetCandidateSubdirectories(folder))
+            {
+                ScanDirectory(subdirectory, repositories, depth + 1);
+            }
         }
     }
 
@@ -87,12 +97,15 @@ internal static class RepositoryLister
     {
         repository = null;
 
-        if (!Repository.IsValid(folder))
+        Repository candidate;
+        try
+        {
+            candidate = new Repository(folder);
+        }
+        catch (RepositoryNotFoundException)
         {
             return false;
         }
-
-        var candidate = new Repository(folder);
 
         if (candidate.Info.IsBare
             || candidate.Info.IsHeadUnborn

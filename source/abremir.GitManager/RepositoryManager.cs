@@ -15,14 +15,14 @@ internal partial class RepositoryManager : Window
     public static event EventHandler<EventArgs>? UiInitialized;
 
     private const string GitRepoManagerWindowTitle = "abremir.GitManager";
-    // Cap the in-memory log buffer to prevent unbounded string growth over long sessions.
-    private const int MaxLogLength = 200_000;
+    // Cap retained log lines in an O(1) queue to avoid unbounded growth and O(n) buffer shifts.
+    private const int MaxLogLines = 2_000;
 
     private readonly FrameView _repositoryWindow;
     private readonly TreeView _repositoryTree;
     private readonly ScrollableCode _logWindow;
     private readonly ConcurrentQueue<LogItem> _logQueue = [];
-    private readonly StringBuilder _logBuffer = new();
+    private readonly Queue<string> _logLines = new();
     private readonly CheckBox _filterByDirty;
     private readonly CheckBox _filterByBehind;
     private readonly CheckBox _filterByError;
@@ -247,15 +247,14 @@ internal partial class RepositoryManager : Window
                     while (_logQueue.TryDequeue(out var log))
                     {
                         // TODO: text color based on LogType  => revisit once https://github.com/gui-cs/Terminal.Gui/pull/1628 has been merged
-                        _logBuffer.Append($"{log.Timestamp:yyyy\\-MM\\-dd HH\\:mm\\:ss\\.ffff} {log.Message}{Environment.NewLine}");
+                        _logLines.Enqueue($"{log.Timestamp:yyyy\\-MM\\-dd HH\\:mm\\:ss\\.ffff} {log.Message}");
+                        if (_logLines.Count > MaxLogLines)
+                        {
+                            _logLines.Dequeue();
+                        }
                     }
 
-                    if (_logBuffer.Length > MaxLogLength)
-                    {
-                        _logBuffer.Remove(0, _logBuffer.Length - MaxLogLength);
-                    }
-
-                    _logWindow.Text = _logBuffer.ToString();
+                    _logWindow.Text = string.Join(Environment.NewLine, _logLines) + Environment.NewLine;
                     _logWindow.VerticalScrollBar.Value = _logWindow.VerticalScrollBar.ScrollableContentSize;
 
                     if (_logWindow.Visible)
@@ -338,7 +337,7 @@ internal partial class RepositoryManager : Window
     private void ResetLogWindow()
     {
         _logQueue.Clear();
-        _logBuffer.Clear();
+        _logLines.Clear();
         _logWindow.Text = string.Empty;
     }
 
@@ -537,33 +536,43 @@ internal partial class RepositoryManager : Window
         var filterBehind = _filterByBehind.Enabled && _filterByBehind.Value is CheckState.Checked;
         var filterError = _filterByError.Enabled && _filterByError.Value is CheckState.Checked;
 
-        List<RepositoryNode> filtered = new(_originalNodeList.Count);
-        foreach (var node in _originalNodeList)
+        IReadOnlyList<RepositoryNode> targetNodes;
+        if (!filterDirty && !filterBehind && !filterError)
         {
-            if (filterDirty && node.Status?.IsDirty != true)
+            targetNodes = _originalNodeList;
+        }
+        else
+        {
+            List<RepositoryNode> filtered = new(_originalNodeList.Count);
+            foreach (var node in _originalNodeList)
             {
-                continue;
+                if (filterDirty && node.Status?.IsDirty != true)
+                {
+                    continue;
+                }
+
+                if (filterBehind && !node.CurrentRepositoryHeadIsBehind)
+                {
+                    continue;
+                }
+
+                if (filterError && !node.HasError)
+                {
+                    continue;
+                }
+
+                filtered.Add(node);
             }
 
-            if (filterBehind && !node.CurrentRepositoryHeadIsBehind)
-            {
-                continue;
-            }
-
-            if (filterError && !node.HasError)
-            {
-                continue;
-            }
-
-            filtered.Add(node);
+            targetNodes = filtered;
         }
 
         var currentObjects = _repositoryTree.Objects;
-        if (currentObjects is null || !currentObjects.SequenceEqual(filtered))
+        if (currentObjects is null || !currentObjects.SequenceEqual(targetNodes))
         {
             _repositoryTree.SelectedObject = null;
             _repositoryTree.ClearObjects();
-            _repositoryTree.AddObjects(filtered);
+            _repositoryTree.AddObjects(targetNodes);
         }
     }
 
