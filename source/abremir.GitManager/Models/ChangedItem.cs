@@ -10,13 +10,15 @@ internal record struct ChangedItem(string Path, ChangeKind Status, string Patch)
     private readonly string GetChangeKindSymbol() =>
         Status switch
         {
-            ChangeKind.Renamed => "(R) ",
+            ChangeKind.Added => "(A) ",
             ChangeKind.Deleted => "(D) ",
             ChangeKind.Modified => "(M) ",
-            ChangeKind.Added => "(A) ",
+            ChangeKind.Renamed => "(R) ",
             ChangeKind.Copied => "(C) ",
             ChangeKind.Ignored => "(I) ",
             ChangeKind.TypeChanged => "(T) ",
+            ChangeKind.Unreadable => "(?) ",
+            ChangeKind.Conflicted => "(!) ",
             _ => string.Empty
         };
 }
